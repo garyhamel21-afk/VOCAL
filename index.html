@@ -215,6 +215,13 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
       <button id="gUp">남→여 (+5)</button>
     </div>
     <div class="ctlGroup">
+      <span class="lbl">보컬</span>
+      <button id="vcOff" class="on" disabled title="음원 그대로">원곡</button>
+      <button id="vcLow" disabled title="보컬을 작게 남겨 길잡이로 듣기">줄임</button>
+      <button id="vcCut" disabled title="보컬을 걷어 내고 반주만 듣기 — AI로 분리해 둔 곡은 그 반주를, 아니면 가운데 소리를 빼는 방식을 씁니다">제거</button>
+      <button id="vcAI" disabled title="AI(Demucs)로 보컬과 반주를 깨끗하게 분리합니다. VOCAL 폴더의 AI분리_시작.bat 을 먼저 실행해 두어야 합니다">✨ AI 분리</button>
+    </div>
+    <div class="ctlGroup">
       <span class="lbl">템포</span>
       <input type="range" id="tempo" min="50" max="150" value="100">
       <span id="tempoVal">100%</span>
@@ -318,6 +325,18 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
     <p class="hint">녹음한 목소리는 스피커와 마이크를 거치느라 반주보다 조금 늦게 들어옵니다. 그 시간을 재서 믹스할 때 당겨 줍니다.
       <b>자동 측정</b>: 헤드폰(이어폰) 한쪽을 마이크에 바짝 대고 누르면 '딱' 소리 다섯 번으로 지연을 잽니다. 한 번만 하면 되고, 장비를 바꾸면 다시 하세요.</p>
     <div class="fBtns"><button class="primary">닫기</button></div>
+  </form>
+</dialog>
+
+<dialog id="aiHelp" style="width:min(540px,94vw)">
+  <form class="dlg" method="dialog">
+    <h2>✨ AI 분리 도우미가 꺼져 있습니다</h2>
+    <p class="hint">AI 분리는 이 PC에서 따로 도는 도우미 프로그램이 계산합니다.<br>
+      1. 탐색기에서 VOCAL 폴더의 <code>AI분리_시작.bat</code> 을 더블클릭합니다.<br>
+      2. 검은 창에 <b>준비 완료</b>가 보이면 아래 [다시 시도]를 누릅니다.<br>
+      3. 곡 하나에 몇 분 걸립니다. 그동안 이 화면은 그대로 써도 됩니다.</p>
+    <p class="hint">처음 실행할 때 한 번 AI 모델을 내려받으므로 인터넷이 필요합니다. 한 번 분리한 곡은 결과가 저장되어 다시 계산하지 않습니다. 다 쓰면 검은 창을 닫으세요.</p>
+    <div class="fBtns"><button type="button" id="aiRetry" class="primary">다시 시도</button><button>닫기</button></div>
   </form>
 </dialog>
 
@@ -909,8 +928,10 @@ async function loadAudio(blob){
     if(my!==loadSeq) return;
     await Engine.load(b);
     if(my!==loadSeq) return;
-    audioBuf=b;
+    audioBuf=b; origBuf=b; cutBuf=null; vocalMode='off'; updateVocalUI();
     $('#tDur').textContent=fmt(b.duration);
+    /* 이 곡을 보컬 줄임/제거로 듣던 중이었으면, 재생 버튼을 열기 전에 다시 적용한다 */
+    if(song&&song.vocalMode&&song.vocalMode!=='off'){ await setVocalMode(song.vocalMode,true); if(my!==loadSeq) return; }
     setTransportEnabled(true); uiSec=-1; kick();
   }catch(e){ if(my===loadSeq) toast('음원을 열 수 없습니다: '+(e&&e.message||e),4000); }
   finally{ if(my===loadSeq) $('#npLoad').hidden=true; }
@@ -1518,6 +1539,190 @@ function applyChordsToBody(segments){
   return inserted;
 }
 
+/* ══════════ 보컬 제거 ══════════
+   대부분의 음반은 보컬을 좌우 한가운데에, 악기는 좌우로 벌려 놓는다.
+   소리를 아주 잘게(주파수별로) 쪼갠 뒤, 조각마다 "왼쪽과 오른쪽에 똑같이 들어 있는 부분"만
+   골라내 빼면 보컬은 사라지고 좌우로 벌린 악기는 스테레오 그대로 남는다 (Center Cut 방식).
+   - 110Hz 아래(베이스·킥)는 가운데에 있어도 건드리지 않는다.
+   - 한계: 가운데에 있는 다른 악기(스네어, 솔로)도 같이 줄고, 좌우로 퍼진 보컬 울림은 남는다.
+   돌려주는 값은 "빼야 할 가운데 소리". 원곡에서 이것을 빼면 반주가 된다. */
+/*CUT-BEGIN*/
+async function centerCutCore(L,R,sr,onProgress){
+  const n=L.length, N=4096, H=N>>2, half=N>>1;
+  const win=new Float32Array(N); for(let i=0;i<N;i++) win[i]=0.5-0.5*Math.cos(2*Math.PI*i/N);
+  const g=new Float32Array(half+1), f0=110, f1=220, f2=15000, f3=18000;        // 보컬이 있는 대역만
+  for(let k=0;k<=half;k++){ const f=k*sr/N; g[k]=f<f0?0:f<f1?(f-f0)/(f1-f0):f<f2?1:f<f3?(f3-f)/(f3-f2):0; }
+  const c=new Float32Array(n), re=new Float32Array(N), im=new Float32Array(N), cr=new Float32Array(N), ci=new Float32Array(N);
+  const scale=1/(1.5*N);                                                       // 겹쳐 더하기 보정(1.5) × 역변환(N)
+  let fi=0; const frames=Math.ceil((n+N)/H);
+  for(let s=H-N;s<n;s+=H,fi++){
+    for(let i=0;i<N;i++){ const j=s+i; if(j>=0&&j<n){ re[i]=L[j]*win[i]; im[i]=R[j]*win[i]; } else{ re[i]=0; im[i]=0; } }
+    fftRadix2(re,im);                                                          // 왼쪽을 실수부, 오른쪽을 허수부에 실어 한 번에 변환
+    for(let k=0;k<=half;k++){
+      const k2=(N-k)&(N-1), ar=re[k], ai=im[k], br=re[k2], bi=-im[k2];
+      const lr=(ar+br)*0.5, li=(ai+bi)*0.5, rr=(ai-bi)*0.5, ri=(br-ar)*0.5;    // 왼쪽·오른쪽 스펙트럼으로 분리
+      const sR=lr+rr, sI=li+ri, dR=lr-rr, dI=li-ri, sumSq=sR*sR+sI*sI;
+      let a=0;
+      /* 좌우가 같을수록 0.5(전부 가운데), 다를수록 0. 차이를 제곱으로 재면(Center Cut 원형은 제곱근)
+         악기와 겹친 조각에서도 보컬을 더 많이 걷어 낸다 — 합성 믹스 기준 보컬 −19dB → −30dB */
+      if(sumSq>1e-18){ a=0.5-0.5*(dR*dR+dI*dI)/sumSq; if(a<0) a=0; }
+      a*=g[k];
+      const xr=sR*a, xi=sI*a;
+      cr[k]=xr; ci[k]=-xi; if(k>0&&k<half){ cr[N-k]=xr; ci[N-k]=xi; }          // 역변환용으로 켤레를 담는다
+    }
+    fftRadix2(cr,ci);
+    for(let i=0;i<N;i++){ const j=s+i; if(j>=0&&j<n) c[j]+=cr[i]*win[i]*scale; }
+    if((fi&63)===63){ if(onProgress) onProgress(fi/frames); await sleep(0); }
+  }
+  return c;
+}
+/*CUT-END*/
+let origBuf=null, cutBuf=null, vocalMode='off', vocalBusy=false;
+const VOCAL_KEEP={off:1,low:0.3,cut:0};                    // 가운데 소리를 얼마나 남길지
+function updateVocalUI(){
+  $('#vcOff').classList.toggle('on',vocalMode==='off'); $('#vcLow').classList.toggle('on',vocalMode==='low'); $('#vcCut').classList.toggle('on',vocalMode==='cut');
+  $('#vcOff').disabled=$('#vcLow').disabled=$('#vcCut').disabled=vocalBusy||!origBuf;
+  updateAIUI();
+}
+/* AI가 분리해 준 반주를 원곡과 같은 길이·같은 위치로 맞춘다.
+   (파일 형식을 오가며 몇 샘플 밀릴 수 있어서, 원곡과 가장 잘 겹치는 위치를 찾아 옮긴다) */
+function alignToOrig(orig,inst){
+  const n=orig.length, m=inst.length, sr=orig.sampleRate, o0=orig.getChannelData(0), i0=inst.getChannelData(0);
+  const win=Math.min(Math.round(4*sr),n>>1), st=Math.floor(n*0.3), MAX=400; let best=-Infinity, lag=0;
+  for(let l=-MAX;l<=MAX;l++){ let s=0; for(let i=st;i<st+win;i+=4){ const j=i+l; if(j>=0&&j<m) s+=o0[i]*i0[j]; } if(s>best){ best=s; lag=l; } }
+  if(Math.abs(lag)===MAX) lag=0;
+  const out=new AudioBuffer({length:n,numberOfChannels:2,sampleRate:sr});
+  for(let ch=0;ch<2;ch++){ const src=inst.getChannelData(Math.min(ch,inst.numberOfChannels-1)), d=out.getChannelData(ch);
+    for(let i=0;i<n;i++){ const j=i+lag; d[i]=(j>=0&&j<m)?src[j]:0; } }
+  out.lag=lag; out.ai=true; out.removedShare=1;
+  return out;
+}
+/* 반주만 남긴 버퍼를 만든다. AI로 분리해 둔 반주가 있으면 그것을 쓰고, 없으면 가운데 소리를 뺀다.
+   좌우가 같은(모노) 음원인데 AI 반주도 없으면 null */
+async function makeCutBuf(onProgress){
+  const b=origBuf;
+  if(song&&song.inst){
+    try{ return alignToOrig(b,await Engine.ctx().decodeAudioData(await song.inst.arrayBuffer())); }
+    catch(e){ console.warn('AI 반주를 읽지 못해 기본 방식으로 대신합니다:',e); }
+  }
+  if(b.numberOfChannels<2) return null;
+  const L=b.getChannelData(0), R=b.getChannelData(1), n=b.length;
+  let d=0, e=0; for(let i=0;i<n;i+=7){ const x=L[i]-R[i]; d+=x*x; e+=L[i]*L[i]+R[i]*R[i]; }
+  if(e<=0||d/e<2e-4) return null;
+  const c=await centerCutCore(L,R,b.sampleRate,onProgress);
+  const out=new AudioBuffer({length:n,numberOfChannels:2,sampleRate:b.sampleRate}), oL=out.getChannelData(0), oR=out.getChannelData(1);
+  let eo=0, ec=0;
+  for(let i=0;i<n;i++){ const v=c[i]; oL[i]=L[i]-v; oR[i]=R[i]-v; }
+  for(let i=0;i<n;i+=7){ eo+=L[i]*L[i]+R[i]*R[i]; ec+=oL[i]*oL[i]+oR[i]*oR[i]; }
+  out.removedShare=eo>0?1-ec/eo:0;                         // 전체 소리 에너지 가운데 몇 %가 빠졌는지 (효과 가늠용)
+  return out;
+}
+async function setVocalMode(mode,quiet){
+  if(!origBuf||vocalBusy||recState) return false;
+  if(mode===vocalMode) return true;
+  const my=loadSeq, s=song;
+  if(mode!=='off'&&!cutBuf){
+    vocalBusy=true; updateVocalUI();
+    const lab=$('#npLoad'); lab.hidden=false;
+    try{ cutBuf=await makeCutBuf(p=>{ if(my===loadSeq) lab.textContent='🎤 보컬 제거 계산 중… '+Math.round(p*100)+'%'; }); }
+    finally{ vocalBusy=false; if(my===loadSeq){ lab.hidden=true; lab.textContent='⏳ 음원 불러오는 중…'; } }
+    if(my!==loadSeq) return false;
+    if(!cutBuf){ updateVocalUI(); toast('좌우가 같은(모노) 음원이라 보컬만 골라 지울 수 없습니다',4500); return false; }
+  }
+  let b=origBuf;
+  if(mode==='cut') b=cutBuf;
+  else if(mode==='low'){                                   // 원곡과 반주를 섞으면 보컬만 작아진다
+    const k=VOCAL_KEEP.low, n=origBuf.length; b=new AudioBuffer({length:n,numberOfChannels:2,sampleRate:origBuf.sampleRate});
+    for(let ch=0;ch<2;ch++){                               // 원곡이 모노여도(AI 반주만 스테레오) 되도록 채널을 맞춘다
+      const o=origBuf.getChannelData(Math.min(ch,origBuf.numberOfChannels-1)), c=cutBuf.getChannelData(ch), d=b.getChannelData(ch);
+      for(let i=0;i<n;i++) d[i]=k*o[i]+(1-k)*c[i];
+    }
+  }
+  const pos=Engine.position(), was=Engine.playing;
+  await Engine.load(b);
+  if(my!==loadSeq) return false;
+  audioBuf=b; Engine.seek(pos); if(was) Engine.play();
+  vocalMode=mode; updateVocalUI(); setPlayUI(); kick();
+  if(s&&s.vocalMode!==mode&&!(mode==='off'&&!s.vocalMode)){ s.vocalMode=mode; dbPut(s); }
+  if(!quiet&&mode!=='off'){
+    const sh=cutBuf.removedShare||0;
+    toast(cutBuf.ai?(mode==='cut'?'✨ AI로 분리한 반주를 재생합니다':'✨ AI 분리 결과로 보컬을 작게 줄였습니다'):sh<0.08?'이 음원은 보컬이 가운데에 모여 있지 않아 효과가 약합니다':(mode==='cut'?'보컬을 지우고 반주만 재생합니다':'보컬을 작게 줄였습니다')+' — 가운데에 있던 다른 악기도 조금 줄 수 있습니다',4500);
+  }
+  return true;
+}
+/* 반주 재료가 바뀌었을 때(AI 분리 완료·삭제) 지금 모드를 새 재료로 다시 적용 */
+async function reapplyVocal(mode){
+  cutBuf=null;
+  if(mode==='off'&&vocalMode==='off'){ updateVocalUI(); return true; }
+  vocalMode='stale';
+  const ok=await setVocalMode(mode,true);
+  if(!ok&&vocalMode==='stale'){                      // 새 재료로는 못 만들 때(모노 음원 등)는 원곡으로 돌아간다
+    const pos=Engine.position(), was=Engine.playing;
+    vocalMode='off'; await Engine.load(origBuf); audioBuf=origBuf; Engine.seek(pos); if(was) Engine.play();
+    if(song&&song.vocalMode){ song.vocalMode='off'; dbPut(song); }
+    updateVocalUI(); setPlayUI(); kick();
+  }
+  return ok;
+}
+
+/* ══════════ AI 보컬 분리 ══════════
+   브라우저만으로는 무거운 AI 모델을 돌릴 수 없어서, 이 PC에서 따로 실행하는 도우미 프로그램
+   (AI분리_시작.bat → tools/sep_server.py, Demucs)에 음원을 보내고 반주를 돌려받는다.
+   돌려받은 반주는 곡과 함께 저장되므로 한 번만 하면 된다. 도우미는 이 PC 안(127.0.0.1)에서만 응답한다. */
+const SEP_URL='http://127.0.0.1:8770';
+let sepJob=null;
+const dbGet=id=>new Promise((res,rej)=>{ const r=tx('readonly').get(id); r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error); });
+async function sepPing(){
+  try{
+    const c=new AbortController(), t=setTimeout(()=>c.abort(),2000);
+    const r=await fetch(SEP_URL+'/ping',{signal:c.signal,cache:'no-store'}); clearTimeout(t);
+    const j=await r.json(); return j&&j.app==='vocal-sep'?j:null;
+  }catch(e){ return null; }
+}
+function updateAIUI(){
+  const b=$('#vcAI'), has=!!(song&&song.inst), mine=sepJob&&song&&sepJob.songId===song.id;
+  b.textContent=mine?'✨ 분리 중 '+sepJob.pct+'%':(has?'✨ AI ✓':'✨ AI 분리');
+  b.disabled=!song||!song.audio||!origBuf;
+}
+async function runAISeparation(){
+  if(!song||!song.audio||!origBuf) return;
+  if(sepJob){ toast(sepJob.songId===song.id?'분리하는 중입니다 — 끝나면 자동으로 반주로 바뀝니다':`'${sepJob.title}'을(를) 분리하는 중입니다. 끝난 뒤에 눌러 주세요`,4000); return; }
+  if(song.inst){
+    if(!confirm('이 곡은 이미 AI로 분리한 반주가 있습니다.\n지우고 기본 방식(가운데 소리 빼기)으로 돌아갈까요?')) return;
+    delete song.inst; delete song.instModel; await dbPut(song);
+    await reapplyVocal(vocalMode); updateAIUI(); toast('AI 분리 결과를 지웠습니다'); return;
+  }
+  const info=await sepPing();
+  if(!info){ $('#aiHelp').showModal(); return; }
+  const id0=song.id, job=sepJob={songId:id0,title:song.title,pct:0};
+  updateAIUI(); toast('✨ AI 분리를 시작했습니다 — 몇 분 걸립니다. 그동안 계속 쓰셔도 됩니다',5000);
+  try{
+    const r=await fetch(SEP_URL+'/separate',{method:'POST',body:song.audio,headers:{'Content-Type':'application/octet-stream'}});
+    if(!r.ok) throw new Error((await r.text())||('도우미 응답 '+r.status));
+    const jid=(await r.json()).id;
+    for(;;){
+      await sleep(1000);
+      const st=await (await fetch(SEP_URL+'/status?id='+encodeURIComponent(jid),{cache:'no-store'})).json();
+      if(st.state==='error') throw new Error(st.error||'분리 실패');
+      job.pct=Math.round((st.progress||0)*100); updateAIUI();
+      if(st.state==='done') break;
+    }
+    const rr=await fetch(SEP_URL+'/result?id='+encodeURIComponent(jid));
+    if(!rr.ok) throw new Error('결과를 받지 못했습니다 ('+rr.status+')');
+    const blob=await rr.blob();
+    /* 기다리는 동안 곡을 편집했을 수 있으니, 저장소의 최신 기록에 반주만 덧붙인다 */
+    const rec=await dbGet(id0);
+    if(rec){ rec.inst=blob; rec.instModel=info.model; rec.vocalMode='cut'; await dbPut(rec); }
+    const mem=songs.find(s=>s.id===id0); if(mem){ mem.inst=blob; mem.instModel=info.model; mem.vocalMode='cut'; }
+    sepJob=null; updateAIUI();
+    if(song&&song.id===id0&&origBuf&&!recState){ await reapplyVocal('cut'); toast('✨ AI 분리 완료 — 보컬 없는 반주로 바꿨습니다',5000); }
+    else{ if(song&&song.id===id0&&vocalMode==='off') cutBuf=null; toast(`✨ '${job.title}' AI 분리 완료`,5000); }
+  }catch(e){
+    sepJob=null; updateAIUI();
+    toast('AI 분리 실패: '+(e&&e.message||e)+' — 도우미 창(검은 창)의 내용을 확인하세요',7000);
+  }
+}
+
 /* ══════════ 곡 관리 ══════════ */
 async function refreshList(selectId){
   songs=(await dbAll()).sort((a,b)=>(a.createdAt||0)-(b.createdAt||0));
@@ -1530,8 +1735,8 @@ async function refreshList(selectId){
 async function selectSong(id){
   if(sync) exitSync();
   loadSeq++;
-  Engine.pause(); Engine.unload(); audioBuf=null; setPlayUI();
-  setTransportEnabled(false); $('#npLoad').hidden=true;
+  Engine.pause(); Engine.unload(); audioBuf=origBuf=cutBuf=null; vocalMode='off'; vocalBusy=false; updateVocalUI(); setPlayUI();
+  setTransportEnabled(false); $('#npLoad').hidden=true; $('#npLoad').textContent='⏳ 음원 불러오는 중…';
   $('#seek').value=0; $('#tCur').textContent='0:00'; $('#tDur').textContent='0:00'; uiSec=uiSeek=-1;
   song=songs.find(s=>s.id===id)||null;
   $('#npTitle').textContent=song?song.title:'곡을 선택하세요';
@@ -1563,7 +1768,7 @@ $('#edForm').addEventListener('submit',async e=>{
   s.artist=$('#edArtist').value.trim();
   s.key=$('#edKey').value.trim();
   s.body=$('#edBody').value;
-  if(f) s.audio=f;
+  if(f){ s.audio=f; delete s.inst; delete s.instModel; }      // 음원이 바뀌면 예전 AI 반주는 맞지 않는다
   await dbPut(s);
   $('#editor').close();
   await refreshList(s.id);
@@ -1647,7 +1852,7 @@ $('#btnAudio').onclick=()=>{ if(!song){ toast('먼저 곡을 선택하거나 등
 $('#audioFile').onchange=async e=>{
   const f=e.target.files[0]; if(!f||!song) return;
   Engine.pause(); setPlayUI();
-  song.audio=f; await dbPut(song);
+  song.audio=f; delete song.inst; delete song.instModel; await dbPut(song);
   await loadAudio(f);
   toast('음원이 연결되었습니다: '+f.name);
   e.target.value='';
@@ -1655,6 +1860,11 @@ $('#audioFile').onchange=async e=>{
 $('#btnPlay').onclick=togglePlay;
 $('#btnStop').onclick=stopPlay;
 $('#btnRec').onclick=()=>{ if(recState) stopRecording(); else startRecording(); };
+$('#vcOff').onclick=()=>setVocalMode('off');
+$('#vcLow').onclick=()=>setVocalMode('low');
+$('#vcCut').onclick=()=>setVocalMode('cut');
+$('#vcAI').onclick=runAISeparation;
+$('#aiRetry').onclick=()=>{ $('#aiHelp').close(); runAISeparation(); };
 $('#seek').addEventListener('input',()=>{ seeking=true; if(audioBuf) $('#tCur').textContent=fmt($('#seek').value/1000*audioBuf.duration); });
 $('#seek').addEventListener('change',()=>{ seeking=false; if(audioBuf) seekTo($('#seek').value/1000*audioBuf.duration); });
 $('#vol').value=LS.get('vol',90);
@@ -1676,7 +1886,7 @@ $('#btnChord').onclick=async()=>{
   if(/\[[A-G]/.test(song.body)&&!confirm('이미 코드가 있습니다. 지우고 새로 추출할까요?')) return;
   const btn=$('#btnChord'); btn.disabled=true;
   try{
-    const res=await analyzeChords(audioBuf,p=>{ btn.textContent='🎸 분석 중 '+Math.round(p*100)+'%'; });
+    const res=await analyzeChords(origBuf||audioBuf,p=>{ btn.textContent='🎸 분석 중 '+Math.round(p*100)+'%'; });
     const nIns=applyChordsToBody(res.segments);
     if(!song.key&&res.key) song.key=res.key;
     await dbPut(song);

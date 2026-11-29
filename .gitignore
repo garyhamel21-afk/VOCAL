@@ -11,3 +11,20 @@ recording/0*/*
 
 # 로컬 미리보기 설정(내 PC 경로가 들어 있음)
 .claude/
+
+# 음원·영상 파일은 어디에 두든 올리지 않는다 (저작권·용량)
+*.flac
+*.mp3
+*.wav
+*.m4a
+*.aac
+*.ogg
+*.opus
+*.wma
+*.aiff
+*.mp4
+*.mkv
+*.webm
+
+# AI 보컬 분리 환경(파이썬 패키지·모델, 수 GB)
+.sep/
