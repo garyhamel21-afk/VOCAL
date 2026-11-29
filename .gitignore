@@ -1,3 +1,13 @@
 push.bat
 Thumbs.db
 Desktop.ini
+
+# recording/ 작업 폴더의 대용량 미디어 파일은 올리지 않는다
+recording/0*/*
+!recording/0*/.gitkeep
+*.aup3
+*.aup3-shm
+*.aup3-wal
+
+# 로컬 미리보기 설정(내 PC 경로가 들어 있음)
+.claude/
