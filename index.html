@@ -350,7 +350,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
       <span class="time" id="tkTime">0:00</span>
     </div>
     <label class="sl">반주 음량 <input type="range" id="tkB" min="0" max="150" value="80"><span id="tkBv"></span></label>
-    <label class="sl">목소리 음량 <input type="range" id="tkV" min="0" max="250" value="100"><span id="tkVv"></span></label>
+    <label class="sl">목소리 음량 <input type="range" id="tkV" min="0" max="300" value="100"><span id="tkVv"></span></label>
     <label class="sl">울림 (리버브) <input type="range" id="tkR" min="0" max="100" value="20"><span id="tkRv"></span></label>
     <label class="sl">목소리 타이밍 <input type="range" id="tkO" min="-300" max="300" step="5" value="0"><span id="tkOv"></span></label>
     <p class="hint">미리 들어 보고, 목소리가 반주보다 <b>늦으면 −</b>, <b>빠르면 +</b> 쪽으로 타이밍을 옮기세요. 매번 같은 만큼 어긋나면 [⚙ 설정]의 녹음 지연 자동 측정을 한 번 해 두면 됩니다.
@@ -1240,7 +1240,27 @@ function reverbIR(sr){
     for(let i=0;i<n;i++){ const t=i/sr; lp+=0.35*((Math.random()*2-1)*Math.exp(-t*3.2)-lp); d[i]=lp*(t<0.012?t/0.012:1); } }
   return irCache=b;
 }
-const tkOpts=()=>({b:$('#tkB').value/100,v:$('#tkV').value/100,r:$('#tkR').value/100,offMs:+$('#tkO').value});
+/* 목소리 크기 자동 맞춤: 작게 녹음돼도 노래하는 구간의 크기를 반주 크기에 맞춘다. 슬라이더 100% = 맞춘 크기 */
+function activeLevel(p){                                  // 50ms 묶음의 세기 중 소리가 나는 묶음만 평균 (쉬는 구간 제외)
+  const m=p.length; if(m<4) return 0;
+  const th=Float32Array.from(p).sort()[Math.floor(m*0.95)]*0.01;
+  let a=0,c=0; for(let j=0;j<m;j++) if(p[j]>th&&p[j]>1e-10){ a+=p[j]; c++; }
+  return c?Math.sqrt(a/c):0;
+}
+function vocalNorm(tk){
+  const sr=tk.sr, B=Math.round(0.05*sr), x=tk.vocal, k=Math.exp(-2*Math.PI*80/sr);
+  const pv=new Float32Array(Math.floor(x.length/B)); let px=0, py=0;
+  for(let j=0;j<pv.length;j++){ let a=0; for(let i=j*B,e=i+B;i<e;i++){ py=k*(py+x[i]-px); px=x[i]; a+=py*py; } pv[j]=a/B; }
+  const L=tk.backing.getChannelData(0), R=tk.backing.getChannelData(1), pb=new Float32Array(Math.floor(tk.N/B));
+  for(let j=0;j<pb.length;j++){ let a=0; for(let i=j*B,e=i+B;i<e;i++) a+=L[i]*L[i]+R[i]*R[i]; pb[j]=a/(2*B); }
+  const lv=activeLevel(pv), lb=activeLevel(pb);
+  if(lv<1e-4) return 1;                                   // 사실상 무음: 키워 봐야 잡음뿐
+  return Math.max(0.5,Math.min(40,(lb>1e-3?lb:0.12)/lv));
+}
+/* 키운 목소리가 넘쳐 찢어지지 않게 큰 순간만 부드럽게 누른다 (0.6 아래는 그대로) */
+const softClip=x=>{ const a=x<0?-x:x; return a<=0.6?x:(x<0?-1:1)*(0.6+0.38*Math.tanh((a-0.6)/0.38)); };
+let clipCurve=null;
+const tkOpts=()=>({b:$('#tkB').value/100,v:$('#tkV').value/100*(take&&take.norm||1),r:$('#tkR').value/100,offMs:+$('#tkO').value});
 /* 목소리 녹음의 0초가 믹스의 몇 초에 놓이는가 */
 const vocalAt=(tk,o)=>(tk.vocalFrame-tk.F0)/tk.sr-tk.L+o.offMs/1000;
 function mixGraph(ctx,dest,tk,o){
@@ -1248,10 +1268,13 @@ function mixGraph(ctx,dest,tk,o){
   const gb=ctx.createGain(); gb.gain.value=o.b; bs.connect(gb); gb.connect(dest);
   const vs=ctx.createBufferSource(); vs.buffer=tk.vocalBuf;
   const hp=ctx.createBiquadFilter(); hp.type='highpass'; hp.frequency.value=80;      // 마이크의 웅웅거리는 저음 잡음 제거
-  const gv=ctx.createGain(); gv.gain.value=o.v; vs.connect(hp); hp.connect(gv); gv.connect(dest);
+  const gv=ctx.createGain(); gv.gain.value=o.v; vs.connect(hp); hp.connect(gv);
+  if(!clipCurve){ clipCurve=new Float32Array(8193); for(let i=0;i<8193;i++) clipCurve[i]=softClip((i/4096-1)*4); }
+  const pre=ctx.createGain(); pre.gain.value=0.25;                                    // 곡선이 ±4까지 받도록 줄여서 넣는다
+  const ws=ctx.createWaveShaper(); ws.curve=clipCurve; gv.connect(pre); pre.connect(ws); ws.connect(dest);
   const cv=ctx.createConvolver(); cv.buffer=reverbIR(ctx.sampleRate);
   const gr=ctx.createGain(); gr.gain.value=o.v*o.r*0.9; hp.connect(cv); cv.connect(gr); gr.connect(dest);
-  return {bs:bs,vs:vs,gb:gb,gv:gv,gr:gr,all:[gb,gv,gr]};
+  return {bs:bs,vs:vs,gb:gb,gv:gv,gr:gr,all:[gb,ws,gr]};
 }
 function mixStart(g,tk,o,when,p){
   g.bs.start(when,p);
@@ -1322,7 +1345,7 @@ function tkStartPreview(p){
 }
 async function openTake(){
   const tk=take, mix=LS.get('mix',null);
-  if(mix){ $('#tkB').value=mix.b; $('#tkV').value=mix.v; $('#tkR').value=mix.r; }
+  if(mix){ $('#tkB').value=mix.b; $('#tkV').value=mix.n?mix.v:100; $('#tkR').value=mix.r; }   // 자동 맞춤 이전에 올려 둔 목소리 음량은 버린다
   $('#tkO').value=0; tkLabels(); tkPaused=0;
   ['tkPlay','tkSave','tkVocal'].forEach(id=>{ $('#'+id).disabled=true; });
   $('#tkInfo').textContent='반주를 준비하는 중…';
@@ -1331,10 +1354,13 @@ async function openTake(){
   tk.vocalBuf.copyToChannel(tk.vocal,0);
   tk.backing=await renderBacking(tk);
   if(take!==tk) return;
+  tk.norm=vocalNorm(tk);
   let info=`길이 ${fmt(tk.N/tk.sr)} · 마이크: ${tk.label||'기본 마이크'} · 가장 큰 소리 ${Math.round(tk.peak*100)}%`;
   if(tk.peak>=0.99) info+=' — ⚠ 소리가 넘쳐 찢어졌습니다. 마이크 게인을 낮추고 다시 녹음하는 것이 좋습니다.';
-  else if(tk.peak<0.05) info+=' — ⚠ 소리가 거의 안 들어왔습니다. 마이크 선택(⚙ 설정)과 음소거를 확인하세요.';
-  else if(tk.peak<0.2) info+=' — 소리가 작은 편입니다. 마이크 게인을 조금 올리거나 목소리 음량을 높이세요.';
+  else if(tk.peak<0.01) info+=' — ⚠ 소리가 거의 안 들어왔습니다. 마이크 선택(⚙ 설정)과 음소거를 확인하세요.';
+  else if(tk.peak<0.2) info+=' — 작게 녹음됐습니다. 윈도우 소리 설정의 입력 볼륨이나 마이크 게인을 올리면 잡음이 줄어듭니다.';
+  if(tk.norm>1.12) info+=` · 목소리를 반주에 맞춰 ${tk.norm.toFixed(1)}배로 키웠습니다.`;
+  else if(tk.norm<0.9) info+=` · 목소리를 반주에 맞춰 ${tk.norm.toFixed(1)}배로 줄였습니다.`;
   if(tk.tempo!==1||tk.pitch!==0) info+=` · 키 ${tk.pitch>0?'+':''}${tk.pitch}, 템포 ${Math.round(tk.tempo*100)}%로 부른 그대로 믹스합니다.`;
   $('#tkInfo').textContent=info;
   ['tkPlay','tkSave','tkVocal'].forEach(id=>{ $('#'+id).disabled=false; });
@@ -1351,7 +1377,7 @@ $('#tkPlay').onclick=()=>{ if(tkPrev) tkStopPreview(); else tkStartPreview(tkPau
 $('#tkSeek').addEventListener('input',()=>{ tkSeeking=true; });
 $('#tkSeek').addEventListener('change',()=>{ tkSeeking=false; const p=$('#tkSeek').value/1000*tkDur(); if(tkPrev) tkStartPreview(p); else{ tkPaused=p; tkUI(); } });
 ['tkB','tkV','tkR'].forEach(id=>$('#'+id).addEventListener('input',()=>{
-  tkLabels(); LS.set('mix',{b:+$('#tkB').value,v:+$('#tkV').value,r:+$('#tkR').value});
+  tkLabels(); LS.set('mix',{b:+$('#tkB').value,v:+$('#tkV').value,r:+$('#tkR').value,n:1});
   if(tkPrev){ const o=tkOpts(), g=tkPrev.g; g.gb.gain.value=o.b; g.gv.gain.value=o.v; g.gr.gain.value=o.v*o.r*0.9; }
 }));
 $('#tkO').addEventListener('input',tkLabels);
@@ -1371,6 +1397,8 @@ $('#tkVocal').onclick=()=>{
   const tk=take, o=tkOpts(), at=vocalAt(tk,o)+(tk.tempo===1?tk.startPos/tk.sr:0);
   const off=Math.round(at*tk.sr), n=Math.max(1,off+tk.vocal.length), out=new Float32Array(n);
   if(off>=0) out.set(tk.vocal,off); else out.set(tk.vocal.subarray(-off));
+  const gain=o.v||tk.norm||1;                             // 화면의 목소리 음량(자동 맞춤 포함)을 그대로 담는다
+  if(gain!==1) for(let i=0;i<n;i++) out[i]=softClip(out[i]*gain);
   download(encodeWav([out.subarray(0,Math.max(1,off+tk.vocal.length))],tk.sr),takeFileName('_목소리'));
   tk.saved=true; toast('목소리 트랙을 저장했습니다',3000);
 };

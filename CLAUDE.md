@@ -8,6 +8,7 @@
   - file://에서는 Blob 주소의 워크릿이 막혀서 data: 주소로 다시 시도한다(2026-11-29 헤드리스 크롬으로 확인). 이 재시도를 지우지 않는다.
   - 가사 본문 형식: `@m:ss.xx`(줄 시작), `<m:ss.xx>`(어절 시각·줄 끝), `[코드]`, `# 구간`, 시각만 있는 빈 줄(간주). `parseLine`/`serLine`이 왕복한다.
   - 녹음(2026-11-29 추가): 같은 워크릿 모듈의 `vocal-rec`가 마이크 샘플을 오디오 시계 프레임과 함께 넘기고, `Engine.startAt`이 반주 첫 소리의 프레임(F0)을 알려 준다. 목소리 위치 = Fm − F0 − 녹음 지연. 믹스용 반주는 `renderBacking`이 같은 `makeCore`로 다시 만든다(녹음 때 나간 소리와 같아야 하므로 Core의 결정성을 깨지 않는다).
+  - 목소리 크기 자동 맞춤(2026-12-10 추가): `vocalNorm`이 노래하는 구간의 목소리 세기를 반주 세기에 맞추는 배율(`take.norm`, 0.5~40배)을 구하고 `tkOpts().v`에 곱한다. 목소리 경로 끝의 WaveShaper(`softClip`)가 0.6 위만 눌러 0.98을 넘지 않게 한다. 사용자의 UFO Mini는 윈도우 입력 볼륨이 52%(+3dB, 범위 −8~+20dB)라 작게 녹음되던 것이 발단.
   - 보컬 제거(2026-11-30 추가): `/*CUT-BEGIN*/ … /*CUT-END*/`의 `centerCutCore`가 "빼야 할 가운데 소리"를 돌려준다. `origBuf`(원곡)·`cutBuf`(반주)·`audioBuf`(지금 엔진에 실린 것)를 구분한다. 녹음 믹스와 길이 계산은 `audioBuf`, 코드 추출은 `origBuf`. DSP 방식이라 실제 음반에서는 목소리 대역 가운데 성분이 6~8dB 주는 정도(사용자 FLAC 1곡 측정).
   - AI 분리(2026-11-30 추가): 앱의 [✨ AI 분리]가 `http://127.0.0.1:8770`의 도우미(`tools/sep_server.py`, Demucs htdemucs)에 음원을 보내고 반주 FLAC을 받아 `song.inst`에 저장한다. `makeCutBuf`는 `song.inst`가 있으면 그것을(`alignToOrig`로 원곡과 정렬), 없으면 DSP를 쓴다. 도우미는 `AI분리_시작.bat`으로 켠다. 환경은 `.sep/`(venv + 모델, 약 800MB, git 제외)이고 `tools/setup_ai.bat`으로 다시 만들 수 있다. 프로토콜: `GET /ping`, `POST /separate`(음원 바이트) → `{id}`, `GET /status?id`, `GET /result?id`. 출처는 `null`(file://)과 localhost만 허용.
   - 곡 데이터는 IndexedDB `vocaldb/songs` (v1과 같은 저장소). 필드를 바꿀 때는 기존 곡이 깨지지 않게 한다.
